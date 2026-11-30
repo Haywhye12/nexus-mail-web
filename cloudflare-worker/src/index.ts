@@ -2687,6 +2687,12 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
             <span id="record-timer-admin" class="hidden font-mono text-[11px] text-white bg-rose-600/30 px-1 rounded">00:00</span>
           </button>
 
+          <!-- Open Full Window (Unlimited Duration) -->
+          <button onclick="openMeetingInNewTab()" class="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg flex items-center space-x-1.5 active:scale-95 transition-all shadow-sm" title="Open meeting in full tab without 5-minute embed limits">
+            <i class="fa-solid fa-up-right-from-square text-[10px]"></i>
+            <span class="hidden sm:inline">Open Full Window</span>
+          </button>
+
           <!-- Copy Invite Link -->
           <button onclick="copyMeetingLink()" class="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium rounded-lg flex items-center space-x-1.5 active:scale-95 transition-all" title="Copy Invite Link">
             <i class="fa-solid fa-link text-[10px]"></i>
@@ -2705,6 +2711,18 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
             <span>Leave</span>
           </button>
         </div>
+      </div>
+
+      <!-- Unlimited Meeting Banner -->
+      <div id="meet-unlimited-banner" class="bg-indigo-950/90 border-b border-indigo-800/80 px-4 py-2 flex items-center justify-between text-xs text-indigo-200 z-10 shrink-0">
+        <div class="flex items-center space-x-2">
+          <i class="fa-solid fa-infinity text-emerald-400"></i>
+          <span><strong>Unlimited Meeting Duration:</strong> Embedded meetings may timeout at 5 minutes due to Jitsi public iframe limits. Click <strong>Launch Full Window</strong> for unlimited time and uninterrupted screen shares.</span>
+        </div>
+        <button onclick="openMeetingInNewTab()" class="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium shadow-sm transition-all flex items-center space-x-1 shrink-0">
+          <i class="fa-solid fa-up-right-from-square text-[10px]"></i>
+          <span>Launch Full Window</span>
+        </button>
       </div>
 
       <!-- Video & Screen Share Container -->
@@ -4568,9 +4586,20 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       joinRoom(code.startsWith('devgeeksnexus-') ? code : 'devgeeksnexus-' + code);
     }
 
-    function joinRoom(roomName) {
+    function openMeetingInNewTab() {
+      if (!currentMeetRoom) return;
+      const url = 'https://meet.jit.si/' + encodeURIComponent(currentMeetRoom);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+
+    function joinRoom(roomName, mode) {
       currentMeetRoom = roomName.toLowerCase().replace(/[^a-z0-9_-]/g, '');
       if (!currentMeetRoom) return;
+
+      if (mode === 'external') {
+        openMeetingInNewTab();
+        return;
+      }
 
       switchTab('meet');
 
@@ -5458,6 +5487,10 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
         <i class="fa-solid fa-hashtag text-indigo-400"></i>
         <span class="font-mono font-medium">${safeRoom}</span>
       </div>
+      <button onclick="openGuestFullWindow()" class="px-2.5 sm:px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm" title="Open in full browser window to prevent 5-minute timeout">
+        <i class="fa-solid fa-up-right-from-square text-[10px]"></i>
+        <span class="hidden sm:inline">Full Window</span>
+      </button>
       <!-- Record Meeting Button -->
       <button id="btn-toggle-record-guest" onclick="toggleMeetingRecording('guest')" class="px-2.5 sm:px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-rose-400 hover:text-rose-300 text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm" title="Record meeting and save to your computer">
         <span id="record-dot-guest" class="w-2 h-2 rounded-full bg-rose-500"></span>
@@ -5505,11 +5538,18 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
             <p>You are entering this meeting as an authorized attendee. No sign-up or downloads required.</p>
           </div>
 
-          <button onclick="startMeeting()" id="btn-enter-room"
-            class="w-full py-3 px-4 bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white font-semibold rounded-xl shadow-lg shadow-indigo-600/30 transition-all flex items-center justify-center gap-2">
-            <i class="fa-solid fa-arrow-right-to-bracket"></i>
-            <span>Join Meeting Now</span>
-          </button>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button onclick="startMeeting('embedded')" id="btn-enter-room"
+              class="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-xs">
+              <i class="fa-solid fa-chalkboard-user"></i>
+              <span>Join in Webmail</span>
+            </button>
+            <button onclick="startMeeting('external')" id="btn-enter-room-full"
+              class="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-xs" title="Recommended: prevents 5-minute timeout">
+              <i class="fa-solid fa-up-right-from-square"></i>
+              <span>Open Full Window</span>
+            </button>
+          </div>
         </div>
 
         <div class="mt-6 pt-4 border-t border-slate-800/80 text-center">
@@ -5556,9 +5596,19 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
       if (e.key === 'Enter') startMeeting();
     });
 
-    function startMeeting() {
+    function openGuestFullWindow() {
+      const url = 'https://meet.jit.si/' + encodeURIComponent(currentRoom);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+
+    function startMeeting(mode) {
       const input = document.getElementById('guest-name');
       participantName = (input.value || '').trim() || 'Attendee ' + Math.floor(100 + Math.random() * 900);
+
+      if (mode === 'external') {
+        openGuestFullWindow();
+        return;
+      }
 
       document.getElementById('prejoin-lobby').classList.add('hidden');
       document.getElementById('leave-screen').classList.add('hidden');
