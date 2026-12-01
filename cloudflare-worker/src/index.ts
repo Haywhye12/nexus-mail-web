@@ -1,5 +1,6 @@
 import PostalMime from 'postal-mime';
 import { Buffer } from 'node:buffer';
+import { LOGO_PNG_BASE64, FAVICON_PNG_BASE64 } from './logoAsset';
 
 export interface Env {
   RESEND_API_KEY?: string;
@@ -591,6 +592,47 @@ export default {
     }
 
     const url = new URL(request.url);
+
+    // PUBLIC BRAND ASSETS: /logo.png, /favicon.png, /favicon.ico, /manifest.webmanifest
+    if (url.pathname === '/logo.png') {
+      const bytes = Buffer.from(LOGO_PNG_BASE64, 'base64');
+      return new Response(bytes, {
+        headers: {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
+
+    if (url.pathname === '/favicon.png' || url.pathname === '/favicon.ico') {
+      const bytes = Buffer.from(FAVICON_PNG_BASE64, 'base64');
+      return new Response(bytes, {
+        headers: {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
+
+    if (url.pathname === '/manifest.webmanifest') {
+      return new Response(JSON.stringify({
+        name: 'Nexus Suite | DevGeeksNexus Mail & Meet',
+        short_name: 'Nexus Suite',
+        start_url: '/',
+        display: 'standalone',
+        background_color: '#020617',
+        theme_color: '#0f172a',
+        icons: [
+          { src: '/favicon.png', sizes: '64x64', type: 'image/png' },
+          { src: '/logo.png', sizes: '256x256', type: 'image/png', purpose: 'any maskable' },
+        ],
+      }), {
+        headers: {
+          'Content-Type': 'application/manifest+json; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
 
     // API: GET /api/track/open (Tracking pixel)
     if (url.pathname === '/api/track/open') {
@@ -2394,6 +2436,11 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Nexus Suite | Mail & Video Training Meetings</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/logo.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0f172a">
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <!-- Jitsi Meet WebRTC Video & Screen Share Engine -->
@@ -2485,7 +2532,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         <i class="fa-solid fa-bars text-lg"></i>
       </button>
       <div class="flex items-center space-x-2">
-        <div class="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white text-xs shadow-md shadow-indigo-600/30">N</div>
+        <img src="/logo.png" alt="Nexus Suite" class="w-7 h-7 rounded-lg object-cover shadow-md shadow-indigo-600/30 ring-1 ring-white/15" />
         <div class="leading-tight">
           <h1 class="font-semibold text-xs text-white">Nexus Suite</h1>
           <span id="mobile-top-account" class="text-[10px] text-indigo-300 font-mono block truncate max-w-[140px]">${initialAccLabel}</span>
@@ -2515,7 +2562,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
     <!-- Brand Header -->
     <div class="p-4 border-b border-slate-800 flex items-center justify-between">
       <div class="flex items-center space-x-2.5">
-        <div class="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white shadow-lg shadow-indigo-500/30">N</div>
+        <img src="/logo.png" alt="Nexus Suite" class="w-8 h-8 rounded-lg object-cover shadow-lg shadow-indigo-500/30 ring-1 ring-white/15" />
         <div>
           <h1 class="font-semibold text-sm leading-tight text-white">Nexus Suite</h1>
           <p class="text-xs text-slate-400">Mail & Video Training</p>
@@ -6278,6 +6325,11 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>DevGeeksNexus Live Meeting & Training</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/logo.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0f172a">
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <!-- Jitsi Meet WebRTC Video & Screen Share Engine -->
@@ -6319,9 +6371,7 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
   <!-- Top Navigation Header -->
   <header class="h-14 md:h-16 shrink-0 bg-slate-900/95 backdrop-blur border-b border-slate-800/80 px-4 md:px-8 flex items-center justify-between z-20">
     <div class="flex items-center gap-3">
-      <div class="w-9 h-9 md:w-10 md:h-10 rounded-xl bg-gradient-to-tr from-indigo-600 via-indigo-500 to-sky-400 flex items-center justify-center text-white shadow-lg shadow-indigo-500/25 ring-1 ring-white/20">
-        <i class="fa-solid fa-video text-sm md:text-base"></i>
-      </div>
+      <img src="/logo.png" alt="DevGeeksNexus" class="w-9 h-9 md:w-10 md:h-10 rounded-xl object-cover shadow-lg shadow-indigo-500/25 ring-1 ring-white/20" />
       <div>
         <div class="flex items-center gap-2">
           <span class="font-bold text-sm md:text-base tracking-tight text-white">DevGeeksNexus</span>
@@ -6364,9 +6414,7 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
     <div id="prejoin-lobby" class="absolute inset-0 flex items-center justify-center p-4 md:p-6 z-10 overflow-y-auto">
       <div class="max-w-md w-full bg-slate-900 border border-slate-800/90 rounded-2xl shadow-2xl p-6 md:p-8 relative">
         <div class="text-center mb-6">
-          <div class="w-16 h-16 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center text-2xl mx-auto mb-4">
-            <i class="fa-solid fa-handshake-angle"></i>
-          </div>
+          <img src="/logo.png" alt="DevGeeksNexus" class="w-16 h-16 rounded-2xl object-cover shadow-xl shadow-indigo-500/25 mx-auto mb-4 ring-1 ring-white/20" />
           <h2 class="text-2xl font-bold text-white tracking-tight">Join Training Session</h2>
           <p class="text-xs text-slate-400 mt-1">High-definition audio, video, chat & screen sharing.</p>
         </div>
@@ -6736,6 +6784,11 @@ function renderLoginHtml(defaultEmail: string): string {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Sign In | DevGeeksNexus Webmail</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/logo.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0f172a">
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <style>
@@ -6758,9 +6811,7 @@ function renderLoginHtml(defaultEmail: string): string {
     
     <!-- Branding Header -->
     <div class="text-center mb-8">
-      <div class="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-600 via-indigo-500 to-sky-400 flex items-center justify-center text-white text-2xl font-black shadow-lg shadow-indigo-500/30 mx-auto mb-4 ring-1 ring-white/20">
-        N
-      </div>
+      <img src="/logo.png" alt="Nexus Suite" class="w-16 h-16 rounded-2xl object-cover shadow-xl shadow-indigo-500/30 mx-auto mb-4 ring-1 ring-white/20" />
       <h1 class="text-2xl font-bold text-white tracking-tight">DevGeeksNexus Webmail</h1>
       <p class="text-xs text-slate-400 mt-1.5">Enterprise Cloudflare Email & Video Hub</p>
     </div>
