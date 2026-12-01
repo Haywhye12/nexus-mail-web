@@ -366,6 +366,81 @@ async function saveMessageToDB(db: any, msg: any) {
   ).run();
 }
 
+function extractEmailAddress(raw: string): string {
+  const s = String(raw || '').trim();
+  const angle = s.match(/<([^>]+)>/);
+  return (angle ? angle[1] : s).trim().toLowerCase();
+}
+
+function isInternalDomainEmail(raw: string): boolean {
+  const addr = extractEmailAddress(raw);
+  return addr.endsWith('@devgeeksnexus.com');
+}
+
+async function deliverInternalCopies(
+  env: Env,
+  params: {
+    senderEmail: string;
+    senderDisplayName: string;
+    toList: string[];
+    ccList: string[];
+    bccList: string[];
+    subject: string;
+    text: string;
+    html: string;
+    attachments: any[];
+    dateIso: string;
+    messageId?: string;
+  }
+): Promise<string[]> {
+  const allRecipients = [...params.toList, ...params.ccList, ...params.bccList];
+  const uniqueInternal: string[] = [];
+  for (const r of allRecipients) {
+    const clean = extractEmailAddress(r);
+    if (clean.endsWith('@devgeeksnexus.com') && !uniqueInternal.includes(clean)) {
+      uniqueInternal.push(clean);
+    }
+  }
+
+  for (const recipientEmail of uniqueInternal) {
+    const inboxId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const inboxMsg = {
+      id: inboxId,
+      account: recipientEmail,
+      from: params.senderEmail,
+      fromName: params.senderDisplayName || params.senderEmail,
+      to: params.toList.join(', '),
+      cc: params.ccList.join(', '),
+      bcc: '',
+      subject: params.subject || '(No Subject)',
+      text: params.text || '',
+      html: params.html || (params.text ? `<p>${params.text}</p>` : ''),
+      date: params.dateIso,
+      messageId: params.messageId || `<${inboxId}@devgeeksnexus.com>`,
+      folder: 'inbox',
+      isRead: false,
+      isStarred: false,
+      isSpam: false,
+      spamReason: null,
+      attachments: params.attachments || [],
+    };
+    if (env.DB) {
+      try {
+        await saveMessageToDB(env.DB, inboxMsg);
+      } catch (dbErr) {
+        console.error(`Error delivering internal email to D1 for ${recipientEmail}:`, dbErr);
+      }
+    }
+    if (env.EMAILS) {
+      try {
+        await env.EMAILS.put(`msg:${inboxMsg.date}:${inboxId}`, JSON.stringify(inboxMsg));
+      } catch (e) {}
+    }
+  }
+
+  return uniqueInternal;
+}
+
 async function saveMessageToKV(kv: any, msg: any) {
   // Direct O(1) write with deterministic key
   const key = `msg:${msg.id}`;
@@ -421,10 +496,11 @@ export default {
       const parsed = await parser.parse(arrayBuffer);
 
       const toAddress = message.to || (parsed.to && parsed.to[0]?.address) || 'info@devgeeksnexus.com';
-      const fromAddress = message.from || (parsed.from?.address) || 'unknown';
+      // Prefer RFC 5322 From header over SMTP envelope bounce address (e.g. *@rsend.devgeeksnexus.com)
+      const fromAddress = (parsed.from?.address) || message.from || 'unknown';
       const ccAddress = (parsed.cc || []).map((c: any) => c.address || c.name).join(', ');
 
-      const targetAccount = resolveAccount(toAddress);
+      const targetAccount = resolveAccount(toAddress).toLowerCase();
 
       // SPAM & PHISHING FILTERING ENGINE
       let isSpam = false;
@@ -520,63 +596,103 @@ export default {
         const item = (await env.EMAILS.get(key.name, 'json')) as any;
         if (item && item.scheduledTime && item.scheduledTime <= now) {
           const apiKey = env.RESEND_API_KEY || env.SMTP_PASS;
-          if (apiKey) {
-            const schedHtml = item.htmlWithTracking || item.html || `<p>${item.text}</p>`;
-            const schedText = (item.text && String(item.text).trim()) ? String(item.text).trim() : htmlToPlainText(item.html || schedHtml);
-            const resendPayload: any = {
-              from: item.fromFormatted || item.from,
-              reply_to: item.from,
-              to: item.toList,
-              subject: item.subject,
-              html: schedHtml,
-              text: schedText,
-              headers: {
-                'X-Entity-Ref-ID': item.id || `sched_${Date.now()}`,
-              },
-            };
-            if (item.ccList && item.ccList.length > 0) resendPayload.cc = item.ccList;
-            if (item.bccList && item.bccList.length > 0) resendPayload.bcc = item.bccList;
-            if (item.attachments && item.attachments.length > 0) {
-              resendPayload.attachments = item.attachments.map((att: any) => ({
-                filename: att.filename,
-                content: att.contentBase64,
-              }));
-            }
+          const schedToList: string[] = Array.isArray(item.toList) ? item.toList : [];
+          const schedCcList: string[] = Array.isArray(item.ccList) ? item.ccList : [];
+          const schedBccList: string[] = Array.isArray(item.bccList) ? item.bccList : [];
+          const extTo = schedToList.filter((r) => !isInternalDomainEmail(r));
+          const extCc = schedCcList.filter((r) => !isInternalDomainEmail(r));
+          const extBcc = schedBccList.filter((r) => !isInternalDomainEmail(r));
+          const hasExternal = extTo.length > 0 || extCc.length > 0 || extBcc.length > 0;
+          const schedHtml = item.htmlWithTracking || item.html || `<p>${item.text}</p>`;
+          const schedText = (item.text && String(item.text).trim()) ? String(item.text).trim() : htmlToPlainText(item.html || schedHtml);
 
-            const sendRes = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify(resendPayload),
+          let dispatchOk = true;
+          let externalMsgId = `internal_${Date.now()}`;
+
+          if (hasExternal) {
+            if (!apiKey) {
+              dispatchOk = false;
+            } else {
+              const resendPayload: any = {
+                from: item.fromFormatted || item.from,
+                reply_to: item.from,
+                to: extTo.length > 0 ? extTo : (extCc.length > 0 ? extCc : [item.from]),
+                subject: item.subject,
+                html: schedHtml,
+                text: schedText,
+                headers: {
+                  'X-Entity-Ref-ID': item.id || `sched_${Date.now()}`,
+                },
+              };
+              if (extTo.length > 0 && extCc.length > 0) resendPayload.cc = extCc;
+              if (extBcc.length > 0) resendPayload.bcc = extBcc;
+              if (item.attachments && item.attachments.length > 0) {
+                resendPayload.attachments = item.attachments.map((att: any) => ({
+                  filename: att.filename,
+                  content: att.contentBase64,
+                }));
+              }
+
+              const sendRes = await fetch('https://api.resend.com/emails', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${apiKey}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify(resendPayload),
+              });
+              if (sendRes.ok) {
+                const resData = (await sendRes.json()) as any;
+                externalMsgId = resData.id || externalMsgId;
+              } else {
+                dispatchOk = false;
+              }
+            }
+          }
+
+          if (dispatchOk) {
+            const nowIso = new Date().toISOString();
+            await deliverInternalCopies(env, {
+              senderEmail: item.from,
+              senderDisplayName: item.fromName || item.from,
+              toList: schedToList,
+              ccList: schedCcList,
+              bccList: schedBccList,
+              subject: item.subject,
+              text: schedText,
+              html: item.html || schedHtml,
+              attachments: item.attachments || [],
+              dateIso: nowIso,
+              messageId: externalMsgId,
             });
 
-            if (sendRes.ok) {
-              const resData = (await sendRes.json()) as any;
-              const sentId = `sent_${Date.now()}`;
-              const sentMsg = {
-                id: sentId,
-                account: item.from,
-                from: item.from,
-                fromName: item.fromName,
-                to: item.toList.join(', '),
-                cc: (item.ccList || []).join(', '),
-                bcc: (item.bccList || []).join(', '),
-                subject: item.subject,
-                text: item.text || '',
-                html: item.html || '',
-                date: new Date().toISOString(),
-                folder: 'sent',
-                isRead: true,
-                isStarred: false,
-                attachments: item.attachments || [],
-                messageId: resData.id,
-                trackingId: item.trackingId || null,
-              };
-              await env.EMAILS.put(`msg:${sentMsg.date}:${sentId}`, JSON.stringify(sentMsg));
-              await env.EMAILS.delete(key.name);
+            const sentId = `sent_${Date.now()}`;
+            const sentMsg = {
+              id: sentId,
+              account: item.from,
+              from: item.from,
+              fromName: item.fromName,
+              to: schedToList.join(', '),
+              cc: schedCcList.join(', '),
+              bcc: schedBccList.join(', '),
+              subject: item.subject,
+              text: item.text || '',
+              html: item.html || '',
+              date: nowIso,
+              folder: 'sent',
+              isRead: true,
+              isStarred: false,
+              attachments: item.attachments || [],
+              messageId: externalMsgId,
+              trackingId: item.trackingId || null,
+            };
+            if (env.DB) {
+              try {
+                await saveMessageToDB(env.DB, sentMsg);
+              } catch (e) {}
             }
+            await env.EMAILS.put(`msg:${sentMsg.date}:${sentId}`, JSON.stringify(sentMsg));
+            await env.EMAILS.delete(key.name);
           }
         }
       }
@@ -2069,56 +2185,81 @@ export default {
           }
         }
 
-        // IMMEDIATE DISPATCH VIA RESEND
+        // IMMEDIATE DISPATCH: Direct internal delivery for @devgeeksnexus.com + Resend for external domains
         const sentId = `sent_${Date.now()}`;
         const plainText = (text && String(text).trim()) ? String(text).trim() : htmlToPlainText(html || finalHtml);
-        const resendPayload: any = {
-          from: `${senderDisplayName} <${senderEmail}>`,
-          reply_to: senderEmail,
-          to: toList,
+        const externalToList = toList.filter((r) => !isInternalDomainEmail(r));
+        const externalCcList = ccList.filter((r) => !isInternalDomainEmail(r));
+        const externalBccList = bccList.filter((r) => !isInternalDomainEmail(r));
+        const hasExternalRecipients = externalToList.length > 0 || externalCcList.length > 0 || externalBccList.length > 0;
+
+        let resendData: any = { id: `internal_${sentId}` };
+
+        if (hasExternalRecipients) {
+          const resendPayload: any = {
+            from: `${senderDisplayName} <${senderEmail}>`,
+            reply_to: senderEmail,
+            to: externalToList.length > 0 ? externalToList : (externalCcList.length > 0 ? externalCcList : [senderEmail]),
+            subject: subject || '(No Subject)',
+            html: finalHtml,
+            text: plainText,
+            headers: {
+              'X-Entity-Ref-ID': sentId,
+            },
+          };
+
+          if (externalToList.length > 0 && externalCcList.length > 0) resendPayload.cc = externalCcList;
+          if (externalBccList.length > 0) resendPayload.bcc = externalBccList;
+
+          if (attachments && attachments.length > 0) {
+            resendPayload.attachments = attachments.map((att: any) => ({
+              filename: att.filename,
+              content: att.contentBase64,
+            }));
+          }
+
+          const apiKey = env.RESEND_API_KEY || env.SMTP_PASS;
+          if (!apiKey) {
+            return new Response(JSON.stringify({ error: 'Resend API key is not configured in worker environment.' }), {
+              status: 500,
+              headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+            });
+          }
+
+          const resendRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(resendPayload),
+          });
+
+          resendData = (await resendRes.json()) as any;
+
+          if (!resendRes.ok) {
+            return new Response(JSON.stringify({ error: resendData.message || 'Resend API failed' }), {
+              status: resendRes.status,
+              headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+            });
+          }
+        }
+
+        // Instantly deliver directly into D1/KV inbox for all internal @devgeeksnexus.com recipients (students & admins)
+        const sentDateIso = new Date().toISOString();
+        const deliveredInternal = await deliverInternalCopies(env, {
+          senderEmail,
+          senderDisplayName,
+          toList,
+          ccList,
+          bccList,
           subject: subject || '(No Subject)',
-          html: finalHtml,
           text: plainText,
-          headers: {
-            'X-Entity-Ref-ID': sentId,
-          },
-        };
-
-        if (ccList.length > 0) resendPayload.cc = ccList;
-        if (bccList.length > 0) resendPayload.bcc = bccList;
-
-        if (attachments && attachments.length > 0) {
-          resendPayload.attachments = attachments.map((att: any) => ({
-            filename: att.filename,
-            content: att.contentBase64,
-          }));
-        }
-
-        const apiKey = env.RESEND_API_KEY || env.SMTP_PASS;
-        if (!apiKey) {
-          return new Response(JSON.stringify({ error: 'Resend API key is not configured in worker environment.' }), {
-            status: 500,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-          });
-        }
-
-        const resendRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(resendPayload),
+          html: html || finalHtml,
+          attachments: attachments || [],
+          dateIso: sentDateIso,
+          messageId: resendData.id,
         });
-
-        const resendData = (await resendRes.json()) as any;
-
-        if (!resendRes.ok) {
-          return new Response(JSON.stringify({ error: resendData.message || 'Resend API failed' }), {
-            status: resendRes.status,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
-          });
-        }
 
         // If this message was sent from a saved draft, delete the draft now
         if (draftId) {
@@ -2150,7 +2291,7 @@ export default {
           subject,
           text: text || '',
           html: html || '',
-          date: new Date().toISOString(),
+          date: sentDateIso,
           folder: 'sent',
           isRead: true,
           isStarred: false,
@@ -2172,7 +2313,7 @@ export default {
           } catch (e) {}
         }
 
-        return new Response(JSON.stringify({ success: true, message: sentMsg }), {
+        return new Response(JSON.stringify({ success: true, message: sentMsg, deliveredInternal }), {
           headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
         });
       } catch (err: any) {
