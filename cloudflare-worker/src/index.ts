@@ -234,6 +234,29 @@ function resolveAccount(toStr: string, defaultAcc: string = 'info@devgeeksnexus.
   return defaultAcc;
 }
 
+function htmlToPlainText(html: string): string {
+  if (!html) return '';
+  return html
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr)[^>]*>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '- ')
+    .replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, label) => {
+      const cleanLabel = String(label || '').replace(/<[^>]+>/g, '').trim();
+      return cleanLabel && cleanLabel !== href ? `${cleanLabel} (${href})` : href;
+    })
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function rowToMessage(row: any): any {
   if (!row) return null;
   let attachments = [];
@@ -455,11 +478,18 @@ export default {
         if (item && item.scheduledTime && item.scheduledTime <= now) {
           const apiKey = env.RESEND_API_KEY || env.SMTP_PASS;
           if (apiKey) {
+            const schedHtml = item.htmlWithTracking || item.html || `<p>${item.text}</p>`;
+            const schedText = (item.text && String(item.text).trim()) ? String(item.text).trim() : htmlToPlainText(item.html || schedHtml);
             const resendPayload: any = {
               from: item.fromFormatted || item.from,
+              reply_to: item.from,
               to: item.toList,
               subject: item.subject,
-              html: item.htmlWithTracking || item.html || `<p>${item.text}</p>`,
+              html: schedHtml,
+              text: schedText,
+              headers: {
+                'X-Entity-Ref-ID': item.id || `sched_${Date.now()}`,
+              },
             };
             if (item.ccList && item.ccList.length > 0) resendPayload.cc = item.ccList;
             if (item.bccList && item.bccList.length > 0) resendPayload.bcc = item.bccList;
@@ -750,8 +780,12 @@ export default {
             },
             body: JSON.stringify({
               from: 'DevGeeksNexus Security <info@devgeeksnexus.com>',
+              reply_to: 'info@devgeeksnexus.com',
               to: [targetSendEmail],
               subject: emailSubject,
+              headers: {
+                'X-Entity-Ref-ID': `otp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+              },
               html: `
                 <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 32px 24px; background: #0f172a; border-radius: 16px; color: #f8fafc; border: 1px solid #1e293b;">
                   <div style="text-align: center; margin-bottom: 24px;">
@@ -1739,11 +1773,18 @@ export default {
         }
 
         // IMMEDIATE DISPATCH VIA RESEND
+        const sentId = `sent_${Date.now()}`;
+        const plainText = (text && String(text).trim()) ? String(text).trim() : htmlToPlainText(html || finalHtml);
         const resendPayload: any = {
           from: `${senderDisplayName} <${senderEmail}>`,
+          reply_to: senderEmail,
           to: toList,
           subject: subject || '(No Subject)',
           html: finalHtml,
+          text: plainText,
+          headers: {
+            'X-Entity-Ref-ID': sentId,
+          },
         };
 
         if (ccList.length > 0) resendPayload.cc = ccList;
@@ -1801,7 +1842,6 @@ export default {
         }
 
         // Store copy in Sent folder
-        const sentId = `sent_${Date.now()}`;
         const sentMsg = {
           id: sentId,
           account: senderEmail,
@@ -3289,14 +3329,14 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
           <!-- Options Drawer: Tracking & Schedule -->
           <div class="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-2">
             <div class="flex items-center justify-between flex-wrap gap-2">
-              <!-- Tracking Checkboxes -->
-              <div class="flex items-center space-x-3 text-slate-600">
+              <!-- Tracking Checkboxes (off by default to maximize Gmail inbox deliverability) -->
+              <div class="flex items-center space-x-3 text-slate-600" title="Tip: Keep tracking off for Gmail recipients so emails avoid spam filters">
                 <label class="flex items-center space-x-1.5 cursor-pointer">
-                  <input type="checkbox" id="check-track-opens" checked class="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5" />
+                  <input type="checkbox" id="check-track-opens" class="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5" />
                   <span class="text-[11px] font-medium"><i class="fa-regular fa-eye mr-1 text-indigo-500"></i> Track Opens</span>
                 </label>
                 <label class="flex items-center space-x-1.5 cursor-pointer">
-                  <input type="checkbox" id="check-track-clicks" checked class="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5" />
+                  <input type="checkbox" id="check-track-clicks" class="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5" />
                   <span class="text-[11px] font-medium"><i class="fa-solid fa-arrow-pointer mr-1 text-indigo-500"></i> Track Clicks</span>
                 </label>
               </div>
@@ -5344,7 +5384,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
           document.getElementById('send-alert').classList.remove('hidden');
           document.getElementById('send-alert-text').textContent = data.scheduled ?
             'Email successfully scheduled for dispatch!' :
-            'Email dispatched successfully with tracking active!';
+            ((trackOpens || trackClicks) ? 'Email dispatched successfully with tracking active!' : 'Email dispatched successfully!');
           setTimeout(() => {
             closeCompose();
             loadMessages();
