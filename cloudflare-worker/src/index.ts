@@ -29,6 +29,47 @@ export interface StudentAccount {
   createdAt: string;
   expiresAt: string | null;
   status: 'active' | 'suspended';
+  assignedMailboxes?: string[]; // Optional delegated org/admin mailboxes (e.g. ['info@devgeeksnexus.com', 'admin@devgeeksnexus.com'])
+}
+
+export interface MessageAssignment {
+  messageId: string;
+  studentEmail: string;
+  studentName: string;
+  assignedBy: string;
+  assignedAt: string;
+  note?: string;
+  status: 'open' | 'completed';
+  originalAccount?: string;
+}
+
+export async function getMessageAssignments(kv: any): Promise<Record<string, MessageAssignment>> {
+  if (!kv) return {};
+  try {
+    const map = await kv.get('msg:assignments', 'json');
+    return map && typeof map === 'object' ? map : {};
+  } catch (e) {
+    console.error('getMessageAssignments error:', e);
+    return {};
+  }
+}
+
+export async function saveMessageAssignments(kv: any, map: Record<string, MessageAssignment>): Promise<void> {
+  if (!kv) return;
+  await kv.put('msg:assignments', JSON.stringify(map));
+}
+
+export function sanitizeAssignedMailboxes(input: any): string[] {
+  if (!Array.isArray(input)) return [];
+  const validEmails = new Set(KNOWN_ACCOUNTS.map((a) => a.email.toLowerCase()));
+  const result: string[] = [];
+  for (const item of input) {
+    const norm = String(item || '').trim().toLowerCase();
+    if (norm && validEmails.has(norm) && !result.includes(norm)) {
+      result.push(norm);
+    }
+  }
+  return result;
 }
 
 export async function getStudentAccounts(kv: any): Promise<StudentAccount[]> {
@@ -157,11 +198,12 @@ export function resolveUserPermissions(userEmail: string, studentsList: StudentA
     (s) => s.studentEmail.toLowerCase() === normalized || s.activeEmail.toLowerCase() === normalized
   );
   if (matchedStudent) {
+    const delegatedMailboxes = sanitizeAssignedMailboxes(matchedStudent.assignedMailboxes);
     return {
       email: matchedStudent.studentEmail.toLowerCase(),
       name: `${matchedStudent.firstName} ${matchedStudent.lastName}`.trim(),
       role: 'student',
-      allowedAccounts: [matchedStudent.studentEmail.toLowerCase()],
+      allowedAccounts: [matchedStudent.studentEmail.toLowerCase(), ...delegatedMailboxes],
     };
   }
 
@@ -947,14 +989,20 @@ export default {
       acc => hasFullAccess || userPerms.allowedAccounts.includes(acc.email.toLowerCase())
     );
     if (userPerms.role === 'student') {
-      userAccessibleAccounts = [{
-        email: userPerms.email,
-        name: userPerms.name,
-        label: 'Student Mailbox',
-        role: 'Temporary Student Account',
-        color: 'sky',
-        avatar: (userPerms.name[0] || 'S').toUpperCase(),
-      }];
+      const delegatedAccounts = KNOWN_ACCOUNTS.filter(
+        acc => userPerms.allowedAccounts.includes(acc.email.toLowerCase())
+      );
+      userAccessibleAccounts = [
+        {
+          email: userPerms.email,
+          name: userPerms.name,
+          label: 'Student Mailbox',
+          role: 'Temporary Student Account',
+          color: 'sky',
+          avatar: (userPerms.name[0] || 'S').toUpperCase(),
+        },
+        ...delegatedAccounts,
+      ];
     }
 
     // SECURITY & ADMIN API: GET & POST /api/admin/security-settings
@@ -1067,7 +1115,7 @@ export default {
 
       // GET: List all students
       if (request.method === 'GET') {
-        return new Response(JSON.stringify({ students: studentsList }), {
+        return new Response(JSON.stringify({ students: studentsList, availableMailboxes: KNOWN_ACCOUNTS }), {
           headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
         });
       }
@@ -1079,8 +1127,9 @@ export default {
           const firstName = (body.firstName || '').trim();
           const lastName = (body.lastName || '').trim();
           const activeEmail = (body.activeEmail || '').trim().toLowerCase();
-          const validityDays = body.validityDays !== undefined ? Number(body.validityDays) : 30;
+          const validityDays = body.validityDays !== undefined && body.validityDays !== 'keep' ? Number(body.validityDays) : 30;
           const status = body.status === 'suspended' ? 'suspended' : 'active';
+          const assignedMailboxes = sanitizeAssignedMailboxes(body.assignedMailboxes);
 
           if (!firstName || !lastName || !activeEmail) {
             return new Response(JSON.stringify({ error: 'First name, last name, and active personal email are required.' }), {
@@ -1111,6 +1160,7 @@ export default {
             createdAt: new Date().toISOString(),
             expiresAt,
             status,
+            assignedMailboxes,
           };
 
           studentsList.unshift(newStudent);
@@ -1144,8 +1194,11 @@ export default {
           if (body.lastName) student.lastName = body.lastName.trim();
           if (body.activeEmail) student.activeEmail = body.activeEmail.trim().toLowerCase();
           if (body.status) student.status = body.status === 'suspended' ? 'suspended' : 'active';
+          if (body.assignedMailboxes !== undefined) {
+            student.assignedMailboxes = sanitizeAssignedMailboxes(body.assignedMailboxes);
+          }
 
-          if (body.validityDays !== undefined) {
+          if (body.validityDays !== undefined && body.validityDays !== 'keep' && body.validityDays !== '') {
             const days = Number(body.validityDays);
             if (days > 0) {
               student.expiresAt = new Date(Date.now() + days * 86400000).toISOString();
@@ -1196,6 +1249,129 @@ export default {
             headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
           });
         }
+      }
+    }
+
+    // MESSAGE ASSIGNMENT API: POST /api/admin/assign-message (Assign or unassign a specific email to a student)
+    if (request.method === 'POST' && url.pathname === '/api/admin/assign-message') {
+      if (userPerms.role !== 'superadmin' && userPerms.role !== 'admin') {
+        return new Response(JSON.stringify({ error: 'Permission denied. Admin role required.' }), {
+          status: 403,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
+      }
+      try {
+        const body = (await request.json()) as any;
+        const messageId = String(body.messageId || '').trim();
+        const studentEmail = String(body.studentEmail || '').trim().toLowerCase();
+        const note = String(body.note || '').trim();
+        let originalAccount = String(body.originalAccount || '').trim().toLowerCase();
+
+        if (!messageId) {
+          return new Response(JSON.stringify({ error: 'messageId is required.' }), {
+            status: 400,
+            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+          });
+        }
+
+        const assignmentsMap = await getMessageAssignments(env.EMAILS);
+
+        // Unassign when studentEmail is blank
+        if (!studentEmail) {
+          delete assignmentsMap[messageId];
+          await saveMessageAssignments(env.EMAILS, assignmentsMap);
+          return new Response(JSON.stringify({ success: true, assignment: null }), {
+            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+          });
+        }
+
+        const targetStudent = studentsList.find(
+          (s) => s.studentEmail.toLowerCase() === studentEmail || s.id === body.studentId
+        );
+        if (!targetStudent) {
+          return new Response(JSON.stringify({ error: 'Selected student account was not found.' }), {
+            status: 404,
+            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (!originalAccount && env.DB) {
+          try {
+            const row = (await env.DB.prepare('SELECT account, to_address, from_address FROM messages WHERE id = ?').bind(messageId).first()) as any;
+            if (row) {
+              originalAccount = (row.account || resolveAccount(row.to_address || row.from_address)).toLowerCase();
+            }
+          } catch (e) {}
+        }
+
+        const assignment: MessageAssignment = {
+          messageId,
+          studentEmail: targetStudent.studentEmail.toLowerCase(),
+          studentName: `${targetStudent.firstName} ${targetStudent.lastName}`.trim(),
+          assignedBy: userPerms.name || userPerms.email,
+          assignedAt: new Date().toISOString(),
+          note,
+          status: 'open',
+          originalAccount: originalAccount || 'admin@devgeeksnexus.com',
+        };
+
+        assignmentsMap[messageId] = assignment;
+        await saveMessageAssignments(env.EMAILS, assignmentsMap);
+
+        return new Response(JSON.stringify({ success: true, assignment }), {
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ error: err.message || 'Failed to assign email.' }), {
+          status: 500,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
+    // MESSAGE ASSIGNMENT STATUS API: PATCH /api/messages/assignment-status (Mark assigned email Handled / Open)
+    if (request.method === 'PATCH' && url.pathname === '/api/messages/assignment-status') {
+      try {
+        const body = (await request.json()) as any;
+        const messageId = String(body.messageId || '').trim();
+        const status = body.status === 'completed' ? 'completed' : 'open';
+        if (!messageId) {
+          return new Response(JSON.stringify({ error: 'messageId is required.' }), {
+            status: 400,
+            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+          });
+        }
+
+        const assignmentsMap = await getMessageAssignments(env.EMAILS);
+        const existing = assignmentsMap[messageId];
+        if (!existing) {
+          return new Response(JSON.stringify({ error: 'No assignment found for this email.' }), {
+            status: 404,
+            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+          });
+        }
+
+        const isAdmin = userPerms.role === 'superadmin' || userPerms.role === 'admin';
+        const isAssignedStudent = existing.studentEmail.toLowerCase() === userPerms.email.toLowerCase();
+        if (!isAdmin && !isAssignedStudent) {
+          return new Response(JSON.stringify({ error: 'Permission denied.' }), {
+            status: 403,
+            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+          });
+        }
+
+        existing.status = status;
+        assignmentsMap[messageId] = existing;
+        await saveMessageAssignments(env.EMAILS, assignmentsMap);
+
+        return new Response(JSON.stringify({ success: true, assignment: existing }), {
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
+      } catch (err: any) {
+        return new Response(JSON.stringify({ error: err.message || 'Failed to update assignment status.' }), {
+          status: 500,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+        });
       }
     }
 
@@ -1436,13 +1612,20 @@ export default {
       const folder = url.searchParams.get('folder') || 'inbox';
       let selectedAccount = (url.searchParams.get('account') || 'all').toLowerCase();
 
-      // Enforce Role Restriction: If member tries to access unpermitted account, default to their first allowed account
+      // Enforce Role Restriction: Allow 'assigned' view, or 'all' when user has multiple permitted mailboxes
       if (!hasFullAccess) {
-        if (selectedAccount === 'all' || !userPerms.allowedAccounts.includes(selectedAccount)) {
+        if (selectedAccount === 'assigned') {
+          // Permitted: shows only messages individually assigned to this user
+        } else if (selectedAccount === 'all') {
+          if (userPerms.allowedAccounts.length <= 1) {
+            selectedAccount = userPerms.allowedAccounts[0] || 'info@devgeeksnexus.com';
+          }
+        } else if (!userPerms.allowedAccounts.includes(selectedAccount)) {
           selectedAccount = userPerms.allowedAccounts[0] || 'info@devgeeksnexus.com';
         }
       }
 
+      const assignmentsMap = await getMessageAssignments(env.EMAILS);
       const allFetched: any[] = [];
 
       // Primary source: Cloudflare D1 Database
@@ -1494,6 +1677,7 @@ export default {
       // Compute statistics per account and folder (filtered by user permissions)
       const stats: Record<string, { unread: number; total: number }> = {
         'all': { unread: 0, total: 0 },
+        'assigned': { unread: 0, total: 0 },
       };
       userAccessibleAccounts.forEach((acc) => {
         stats[acc.email.toLowerCase()] = { unread: 0, total: 0 };
@@ -1506,24 +1690,49 @@ export default {
         spam: 0,
       };
 
+      const currentUserEmailLower = userPerms.email.toLowerCase();
+
       for (const item of allFetched) {
         const itemAcc = (item.account || resolveAccount(item.from || item.to)).toLowerCase();
-        
-        // Skip messages the user is not allowed to see
-        if (!hasFullAccess && !userPerms.allowedAccounts.includes(itemAcc)) {
+        const assignment = assignmentsMap[item.id] || null;
+        item.assignment = assignment;
+
+        const isAssignedToMe = !!(assignment && assignment.studentEmail.toLowerCase() === currentUserEmailLower);
+        const canAccessByMailbox = hasFullAccess || userPerms.allowedAccounts.includes(itemAcc);
+
+        // Skip messages the user is neither permitted by mailbox nor individually assigned
+        if (!canAccessByMailbox && !isAssignedToMe) {
           continue;
         }
 
-        const matchesCurrentAcc = selectedAccount === 'all' || itemAcc === selectedAccount;
-
-        if (matchesCurrentAcc) {
-          if (item.folder === 'inbox') folderCounts.inbox++;
-          if (item.folder === 'drafts') folderCounts.drafts++;
-          if (item.folder === 'sent') folderCounts.sent++;
-          if (item.folder === 'spam') folderCounts.spam++;
+        // Count assigned messages badge
+        if ((hasFullAccess && assignment) || (!hasFullAccess && isAssignedToMe)) {
+          stats['assigned'].total++;
+          if (assignment && assignment.status !== 'completed') {
+            stats['assigned'].unread++;
+          }
         }
 
-        if (item.folder === 'inbox') {
+        const matchesCurrentAcc =
+          selectedAccount === 'assigned'
+            ? (hasFullAccess ? !!assignment : isAssignedToMe)
+            : (canAccessByMailbox && (selectedAccount === 'all' || itemAcc === selectedAccount));
+
+        if (matchesCurrentAcc) {
+          if (selectedAccount === 'assigned') {
+            if (item.folder !== 'spam' && item.folder !== 'drafts') folderCounts.inbox++;
+            if (item.folder === 'drafts') folderCounts.drafts++;
+            if (item.folder === 'sent') folderCounts.sent++;
+            if (item.folder === 'spam') folderCounts.spam++;
+          } else {
+            if (item.folder === 'inbox') folderCounts.inbox++;
+            if (item.folder === 'drafts') folderCounts.drafts++;
+            if (item.folder === 'sent') folderCounts.sent++;
+            if (item.folder === 'spam') folderCounts.spam++;
+          }
+        }
+
+        if (canAccessByMailbox && item.folder === 'inbox') {
           if (stats[itemAcc]) {
             stats[itemAcc].total++;
             if (!item.isRead) stats[itemAcc].unread++;
@@ -1536,9 +1745,19 @@ export default {
       // Filter messages for current view
       const messages = allFetched.filter((item) => {
         const itemAcc = (item.account || resolveAccount(item.folder === 'sent' || item.folder === 'drafts' ? item.from : item.to)).toLowerCase();
-        
-        // Strict role permission filter
-        if (!hasFullAccess && !userPerms.allowedAccounts.includes(itemAcc)) {
+        const assignment = item.assignment || null;
+        const isAssignedToMe = !!(assignment && assignment.studentEmail.toLowerCase() === currentUserEmailLower);
+        const canAccessByMailbox = hasFullAccess || userPerms.allowedAccounts.includes(itemAcc);
+
+        if (selectedAccount === 'assigned') {
+          const allowedAssigned = hasFullAccess ? !!assignment : isAssignedToMe;
+          if (!allowedAssigned) return false;
+          if (folder === 'inbox') return item.folder !== 'spam' && item.folder !== 'drafts';
+          return !folder || item.folder === folder;
+        }
+
+        // Strict role permission filter for normal mailbox views
+        if (!canAccessByMailbox) {
           return false;
         }
 
@@ -1577,8 +1796,21 @@ export default {
         let senderDisplayName = 'DevGeeksNexus Team';
 
         if (userPerms.role === 'student') {
-          senderEmail = userPerms.email.toLowerCase();
-          senderDisplayName = userPerms.name;
+          const requestedFrom = (from || '').trim().toLowerCase();
+          if (requestedFrom && requestedFrom !== userPerms.email.toLowerCase()) {
+            if (!userPerms.allowedAccounts.includes(requestedFrom)) {
+              return new Response(JSON.stringify({ error: 'Permission denied. You do not have access to draft from this mailbox.' }), {
+                status: 403,
+                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+              });
+            }
+            const matchedDelegated = KNOWN_ACCOUNTS.find((acc) => acc.email.toLowerCase() === requestedFrom);
+            senderEmail = matchedDelegated ? matchedDelegated.email : requestedFrom;
+            senderDisplayName = matchedDelegated ? matchedDelegated.name : userPerms.name;
+          } else {
+            senderEmail = userPerms.email.toLowerCase();
+            senderDisplayName = userPerms.name;
+          }
         } else {
           const matchedAccount = KNOWN_ACCOUNTS.find(
             (acc) => acc.email.toLowerCase() === (from || '').trim().toLowerCase()
@@ -1650,7 +1882,7 @@ export default {
     if (request.method === 'POST' && url.pathname === '/api/send') {
       try {
         const body = (await request.json()) as any;
-        const { from, to, cc, bcc, subject, html, text, attachments, draftId, scheduledAt, trackOpens, trackClicks } = body;
+        const { from, to, cc, bcc, subject, html, text, attachments, draftId, scheduledAt, trackOpens, trackClicks, assignedMessageId } = body;
 
         const toList = parseEmailList(to);
         const ccList = parseEmailList(cc);
@@ -1668,15 +1900,38 @@ export default {
         let senderDisplayName = 'DevGeeksNexus Team';
 
         if (userPerms.role === 'student') {
-          // Strict sandboxing: student can only send from their assigned student email
-          if (from && from.trim().toLowerCase() !== userPerms.email.toLowerCase()) {
-            return new Response(JSON.stringify({ error: 'Permission denied. Students can only send from their assigned student address.' }), {
+          const requestedFrom = (from || '').trim().toLowerCase();
+          if (!requestedFrom || requestedFrom === userPerms.email.toLowerCase()) {
+            senderEmail = userPerms.email.toLowerCase();
+            senderDisplayName = userPerms.name;
+          } else if (userPerms.allowedAccounts.includes(requestedFrom)) {
+            const matchedDelegated = KNOWN_ACCOUNTS.find((acc) => acc.email.toLowerCase() === requestedFrom);
+            senderEmail = matchedDelegated ? matchedDelegated.email : requestedFrom;
+            senderDisplayName = matchedDelegated ? matchedDelegated.name : userPerms.name;
+          } else if (assignedMessageId) {
+            // Allow replying from the original admin mailbox for an individually assigned email
+            const assignmentsMap = await getMessageAssignments(env.EMAILS);
+            const assignedRec = assignmentsMap[String(assignedMessageId)];
+            if (
+              assignedRec &&
+              assignedRec.studentEmail.toLowerCase() === userPerms.email.toLowerCase() &&
+              (assignedRec.originalAccount || '').toLowerCase() === requestedFrom
+            ) {
+              const matchedDelegated = KNOWN_ACCOUNTS.find((acc) => acc.email.toLowerCase() === requestedFrom);
+              senderEmail = matchedDelegated ? matchedDelegated.email : requestedFrom;
+              senderDisplayName = matchedDelegated ? matchedDelegated.name : userPerms.name;
+            } else {
+              return new Response(JSON.stringify({ error: 'Permission denied. You can only send from your assigned mailbox or delegated admin mail.' }), {
+                status: 403,
+                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+              });
+            }
+          } else {
+            return new Response(JSON.stringify({ error: 'Permission denied. Students can only send from their assigned mailbox or delegated admin mailboxes.' }), {
               status: 403,
               headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
             });
           }
-          senderEmail = userPerms.email.toLowerCase();
-          senderDisplayName = userPerms.name;
         } else {
           const matchedAccount = KNOWN_ACCOUNTS.find(
             (acc) => acc.email.toLowerCase() === (from || '').trim().toLowerCase()
@@ -1892,6 +2147,35 @@ export default {
         const body = (await request.json()) as any;
         const { id, action, isRead } = body;
 
+        // Enforce permission check for non-admin users (mailbox access or individual assignment)
+        if (!hasFullAccess && id) {
+          let targetAccount = '';
+          if (env.DB) {
+            try {
+              const row = (await env.DB.prepare('SELECT account, to_address, from_address FROM messages WHERE id = ?').bind(id).first()) as any;
+              if (row) targetAccount = (row.account || resolveAccount(row.to_address || row.from_address)).toLowerCase();
+            } catch (e) {}
+          }
+          const hasMailboxPerm = targetAccount && userPerms.allowedAccounts.includes(targetAccount);
+          if (!hasMailboxPerm) {
+            const assignmentsMap = await getMessageAssignments(env.EMAILS);
+            const assignedRec = assignmentsMap[id];
+            const isAssignedToMe = !!(assignedRec && assignedRec.studentEmail.toLowerCase() === userPerms.email.toLowerCase());
+            if (!isAssignedToMe) {
+              return new Response(JSON.stringify({ error: 'Permission denied for this message.' }), {
+                status: 403,
+                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+              });
+            }
+            if (action === 'delete') {
+              return new Response(JSON.stringify({ error: 'Only admins or full mailbox delegates can delete assigned admin emails.' }), {
+                status: 403,
+                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+              });
+            }
+          }
+        }
+
         if (env.DB) {
           try {
             if (action === 'delete') {
@@ -2049,7 +2333,9 @@ export default {
     }
 
     // Default: Serve the complete Nexus Suite for Authenticated User
-    const currentStudent = studentsList.find(s => s.studentEmail.toLowerCase() === authEmail.toLowerCase());
+    const currentStudent = studentsList.find(
+      s => s.studentEmail.toLowerCase() === authEmail.toLowerCase() || s.activeEmail.toLowerCase() === authEmail.toLowerCase()
+    );
     return new Response(renderWebAppHtml(authEmail, currentStudent), {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
@@ -2065,6 +2351,43 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
   const studentEmail = currentStudent ? currentStudent.studentEmail : '';
   const studentInitial = currentStudent && currentStudent.firstName ? currentStudent.firstName[0].toUpperCase() : 'S';
   const studentDisplayName = currentStudent ? `${currentStudent.firstName} ${currentStudent.lastName}`.trim() : '';
+
+  const orgMailboxesMeta = [
+    {
+      email: 'info@devgeeksnexus.com',
+      name: 'DevGeeksNexus Team',
+      label: 'Info Desk',
+      btnId: 'acc-info',
+      badgeId: 'badge-acc-info',
+      avatar: 'I',
+      avatarClass: 'bg-indigo-900/60 text-indigo-300 border border-indigo-700/40',
+    },
+    {
+      email: 'ayomidebobani@devgeeksnexus.com',
+      name: 'Ayomide Bobani',
+      label: 'Ayomide Bobani',
+      btnId: 'acc-ayomide',
+      badgeId: 'badge-acc-ayomide',
+      avatar: 'A',
+      avatarClass: 'bg-emerald-900/60 text-emerald-300 border border-emerald-700/40',
+    },
+    {
+      email: 'admin@devgeeksnexus.com',
+      name: 'Admin | DevGeeksNexus',
+      label: 'Administrator',
+      btnId: 'acc-admin',
+      badgeId: 'badge-acc-admin',
+      avatar: '🛡️',
+      avatarClass: 'bg-amber-900/60 text-amber-300 border border-amber-700/40',
+    },
+  ];
+  const studentAssignedRaw = currentStudent && Array.isArray(currentStudent.assignedMailboxes)
+    ? currentStudent.assignedMailboxes.map((e) => String(e || '').trim().toLowerCase())
+    : [];
+  const delegatedMailboxes = isStudent
+    ? orgMailboxesMeta.filter((m) => studentAssignedRaw.includes(m.email.toLowerCase()))
+    : [];
+  const initialAccLabel = isStudent ? (studentDisplayName || 'Student Mailbox') : 'All Mailboxes';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -2146,6 +2469,11 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
     body.theme-dark #student-modal input, body.theme-dark #student-modal select { background-color: #020617 !important; border-color: #334155 !important; color: #f8fafc !important; }
     body.theme-dark #student-modal label { color: #cbd5e1 !important; }
     body.theme-dark #student-modal .text-slate-900 { color: #f8fafc !important; }
+    body.theme-dark #student-delegation-box { background-color: #1e293b !important; border-color: #334155 !important; }
+    body.theme-dark #assign-mail-modal .bg-white { background-color: #0f172a !important; border-color: #1e293b !important; color: #f8fafc !important; }
+    body.theme-dark #assign-mail-modal .bg-slate-50, body.theme-dark #assign-mail-modal .bg-slate-50\/50 { background-color: #1e293b !important; border-color: #334155 !important; }
+    body.theme-dark #assign-mail-modal select, body.theme-dark #assign-mail-modal textarea { background-color: #020617 !important; border-color: #334155 !important; color: #f8fafc !important; }
+    body.theme-dark #assign-mail-modal .text-slate-900, body.theme-dark #assign-mail-modal .text-slate-800 { color: #f8fafc !important; }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 h-screen h-screen-ios flex flex-col md:flex-row overflow-hidden">
@@ -2160,7 +2488,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         <div class="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white text-xs shadow-md shadow-indigo-600/30">N</div>
         <div class="leading-tight">
           <h1 class="font-semibold text-xs text-white">Nexus Suite</h1>
-          <span id="mobile-top-account" class="text-[10px] text-indigo-300 font-mono block truncate max-w-[140px]">All Mailboxes</span>
+          <span id="mobile-top-account" class="text-[10px] text-indigo-300 font-mono block truncate max-w-[140px]">${initialAccLabel}</span>
         </div>
       </div>
     </div>
@@ -2223,6 +2551,46 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
           </div>
           <span id="badge-acc-student" class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 font-mono">0</span>
         </button>
+
+        ${delegatedMailboxes.length > 0 ? `
+        <div class="pt-1.5 pb-0.5 px-1">
+          <span class="text-[10px] font-bold text-amber-400/90 uppercase tracking-wider flex items-center gap-1">
+            <i class="fa-solid fa-key text-[9px]"></i>
+            <span>Assigned Admin Mail</span>
+          </span>
+        </div>
+        ${delegatedMailboxes.map((acc) => `
+        <button onclick="switchAccount('${acc.email}')" id="${acc.btnId}" class="w-full flex items-center justify-between p-2 rounded-lg text-xs font-medium transition-all text-slate-300 hover:bg-slate-800/80 border border-transparent">
+          <div class="flex items-center space-x-2.5 truncate">
+            <div class="w-6 h-6 rounded-md ${acc.avatarClass} flex items-center justify-center text-[11px] font-bold">
+              ${acc.avatar}
+            </div>
+            <div class="text-left truncate">
+              <div class="text-xs font-semibold leading-tight text-white flex items-center gap-1.5">
+                <span>${acc.label}</span>
+                <span class="px-1 py-0.2 rounded text-[8px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/30">Assigned</span>
+              </div>
+              <div class="text-[10px] text-slate-400 truncate font-mono">${acc.email}</div>
+            </div>
+          </div>
+          <span id="${acc.badgeId}" class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 font-mono">0</span>
+        </button>
+        `).join('')}
+        ` : ''}
+
+        <!-- Individually Assigned Admin Emails -->
+        <button onclick="switchAccount('assigned')" id="acc-assigned" class="w-full flex items-center justify-between p-2 rounded-lg text-xs font-medium transition-all text-slate-300 hover:bg-slate-800/80 border border-transparent">
+          <div class="flex items-center space-x-2.5 truncate">
+            <div class="w-6 h-6 rounded-md bg-purple-900/60 text-purple-300 border border-purple-700/40 flex items-center justify-center text-[11px] font-bold">
+              <i class="fa-solid fa-clipboard-check text-[10px]"></i>
+            </div>
+            <div class="text-left truncate">
+              <div class="text-xs font-semibold leading-tight text-white">Assigned Tasks</div>
+              <div class="text-[10px] text-slate-400 truncate">Admin-delegated emails</div>
+            </div>
+          </div>
+          <span id="badge-acc-assigned" class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 font-mono">0</span>
+        </button>
         ` : `
         <!-- All Mailboxes -->
         <button onclick="switchAccount('all')" id="acc-all" class="w-full flex items-center justify-between p-2 rounded-lg text-xs font-medium transition-all bg-indigo-600/20 text-indigo-300 border border-indigo-500/30">
@@ -2278,6 +2646,20 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
             </div>
           </div>
           <span id="badge-acc-admin" class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 font-mono">0</span>
+        </button>
+
+        <!-- Assigned to Students Tracker -->
+        <button onclick="switchAccount('assigned')" id="acc-assigned" class="w-full flex items-center justify-between p-2 rounded-lg text-xs font-medium transition-all text-slate-300 hover:bg-slate-800/80 border border-transparent">
+          <div class="flex items-center space-x-2.5 truncate">
+            <div class="w-6 h-6 rounded-md bg-purple-900/60 text-purple-300 border border-purple-700/40 flex items-center justify-center text-[11px] font-bold">
+              <i class="fa-solid fa-user-check text-[10px]"></i>
+            </div>
+            <div class="text-left truncate">
+              <div class="text-xs font-semibold leading-tight text-white">Assigned to Students</div>
+              <div class="text-[10px] text-slate-400 truncate">Delegated email tracker</div>
+            </div>
+          </div>
+          <span id="badge-acc-assigned" class="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 font-mono">0</span>
         </button>
         `}
       </div>
@@ -2452,7 +2834,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         <div class="flex items-center space-x-2">
           <span id="folder-title" class="font-bold uppercase text-slate-700 tracking-wider">Inbox</span>
           <span class="text-slate-300">•</span>
-          <span id="current-acc-label" class="font-semibold text-indigo-600 truncate max-w-[140px] sm:max-w-[180px]">All Mailboxes</span>
+          <span id="current-acc-label" class="font-semibold text-indigo-600 truncate max-w-[140px] sm:max-w-[180px]">${initialAccLabel}</span>
         </div>
         <span id="list-count-badge" class="text-[11px] text-slate-400 font-mono">0 msgs</span>
       </div>
@@ -2519,6 +2901,14 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
                 </button>
               </div>
             </div>
+
+            ${!isStudent ? `
+            <!-- Assign Individual Email to Student (Admin Only) -->
+            <button id="btn-detail-assign" onclick="openAssignMailModal()" class="px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 border border-purple-200 rounded-lg text-xs font-semibold text-purple-700 flex items-center space-x-1.5 active:scale-95 transition-all shadow-xs" title="Assign this specific email to a student to manage">
+              <i class="fa-solid fa-user-check text-purple-600"></i>
+              <span class="hidden sm:inline">Assign</span>
+            </button>
+            ` : ''}
           </div>
           <div class="flex items-center space-x-1.5 overflow-hidden">
             <span id="detail-account-badge" class="px-2 py-0.5 rounded text-[10px] sm:text-[11px] font-mono font-medium truncate max-w-[130px] sm:max-w-none"></span>
@@ -2528,6 +2918,36 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
 
             <!-- Detail Content -->
         <div class="flex-1 overflow-y-auto p-4 sm:p-6 custom-scroll touch-scroll">
+
+          <!-- Delegated / Assigned Email Banner -->
+          <div id="detail-assignment-banner" class="hidden mb-4 p-3.5 rounded-xl bg-purple-50 border border-purple-200 text-purple-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
+            <div class="flex items-start space-x-2.5">
+              <div class="w-8 h-8 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center flex-shrink-0 mt-0.5">
+                <i class="fa-solid fa-user-check"></i>
+              </div>
+              <div>
+                <div class="flex items-center flex-wrap gap-1.5">
+                  <span class="font-bold text-purple-900">Assigned to <span id="assign-banner-student"></span></span>
+                  <span id="assign-banner-status" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">Pending</span>
+                </div>
+                <p id="assign-banner-meta" class="text-[11px] text-purple-700 mt-0.5"></p>
+                <p id="assign-banner-note" class="hidden text-[11px] text-slate-700 mt-1 p-2 rounded-lg bg-white/80 border border-purple-100 italic"></p>
+              </div>
+            </div>
+            <div class="flex items-center space-x-1.5 self-start sm:self-auto flex-shrink-0">
+              <button id="btn-toggle-assign-status" onclick="toggleAssignmentStatus()" class="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-semibold shadow-xs transition-colors">
+                <i class="fa-solid fa-check mr-1"></i> Mark Handled
+              </button>
+              ${!isStudent ? `
+              <button onclick="openAssignMailModal()" class="px-2.5 py-1.5 bg-white hover:bg-purple-100 text-purple-700 border border-purple-300 rounded-lg text-[11px] font-semibold transition-colors">
+                Reassign
+              </button>
+              <button onclick="unassignCurrentMail()" class="px-2 py-1.5 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded-lg text-[11px] font-semibold transition-colors" title="Remove Assignment">
+                <i class="fa-solid fa-xmark"></i>
+              </button>
+              ` : ''}
+            </div>
+          </div>
           
           <!-- Quarantined Spam Warning Banner -->
           <div id="detail-spam-notice" class="hidden mb-4 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs">
@@ -2866,6 +3286,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
                 <th class="py-2.5 px-3">Student Name</th>
                 <th class="py-2.5 px-3">Temporary Email</th>
                 <th class="py-2.5 px-3">Active (Personal) Email</th>
+                <th class="py-2.5 px-3">Assigned Admin Mail</th>
                 <th class="py-2.5 px-3">Expires</th>
                 <th class="py-2.5 px-3">Status</th>
                 <th class="py-2.5 px-3 text-right">Actions</th>
@@ -2873,12 +3294,12 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
             </thead>
             <tbody id="student-members-table-body" class="divide-y divide-slate-100">
               <tr>
-                <td colspan="6" class="py-6 text-center text-slate-400">Loading student accounts...</td>
+                <td colspan="7" class="py-6 text-center text-slate-400">Loading student accounts...</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p class="text-[11px] text-slate-500 italic"><i class="fa-solid fa-shield-halved mr-1 text-sky-500"></i> Students are strictly sandboxed to their own temporary mailbox with zero visibility of info@ or admin@ mailboxes, and can log in via OTP sent to their active personal email.</p>
+        <p class="text-[11px] text-slate-500 italic"><i class="fa-solid fa-shield-halved mr-1 text-sky-500"></i> By default, students are strictly sandboxed to their own temporary mailbox. You can optionally delegate specific admin mailboxes (like info@ or admin@) to a student here, or assign individual emails directly from the inbox reading pane.</p>
       </div>
 
       <!-- Team Role Management Table -->
@@ -3170,6 +3591,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
           <div>
             <label class="block text-xs font-semibold text-slate-700 mb-1">Mailbox Validity</label>
             <select id="student-validity" class="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-sky-500">
+              <option value="keep" id="student-validity-keep-opt" class="hidden">Keep Current Expiration</option>
               <option value="30">30 Days</option>
               <option value="60">60 Days</option>
               <option value="90">90 Days</option>
@@ -3187,6 +3609,50 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
           </div>
         </div>
 
+        <!-- Delegated Admin Mailboxes -->
+        <div id="student-delegation-box" class="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <label class="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+              <i class="fa-solid fa-key text-amber-600"></i>
+              <span>Assign Admin Mailboxes to Manage (Optional)</span>
+            </label>
+            <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">Delegation</span>
+          </div>
+          <p class="text-[11px] text-slate-600 leading-snug">Leave unchecked to keep this student strictly isolated. Checked mailboxes will appear in the student's sidebar so they can read, reply, and manage mail for that address (without admin security panel access).</p>
+          <div class="space-y-1.5 pt-1">
+            <label class="flex items-center justify-between p-2 rounded-lg bg-white border border-slate-200 hover:border-indigo-300 cursor-pointer transition-colors">
+              <div class="flex items-center space-x-2.5">
+                <input type="checkbox" class="student-assign-mailbox rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" value="info@devgeeksnexus.com" />
+                <div>
+                  <div class="text-xs font-semibold text-slate-900">Info Desk</div>
+                  <div class="text-[10px] font-mono text-slate-500">info@devgeeksnexus.com — General &amp; Student Inquiries</div>
+                </div>
+              </div>
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">INFO</span>
+            </label>
+            <label class="flex items-center justify-between p-2 rounded-lg bg-white border border-slate-200 hover:border-amber-300 cursor-pointer transition-colors">
+              <div class="flex items-center space-x-2.5">
+                <input type="checkbox" class="student-assign-mailbox rounded border-slate-300 text-amber-600 focus:ring-amber-500" value="admin@devgeeksnexus.com" />
+                <div>
+                  <div class="text-xs font-semibold text-slate-900">Administrator</div>
+                  <div class="text-[10px] font-mono text-slate-500">admin@devgeeksnexus.com — System &amp; Admin Desk</div>
+                </div>
+              </div>
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-200">ADMIN</span>
+            </label>
+            <label class="flex items-center justify-between p-2 rounded-lg bg-white border border-slate-200 hover:border-emerald-300 cursor-pointer transition-colors">
+              <div class="flex items-center space-x-2.5">
+                <input type="checkbox" class="student-assign-mailbox rounded border-slate-300 text-emerald-600 focus:ring-emerald-500" value="ayomidebobani@devgeeksnexus.com" />
+                <div>
+                  <div class="text-xs font-semibold text-slate-900">Ayomide Bobani</div>
+                  <div class="text-[10px] font-mono text-slate-500">ayomidebobani@devgeeksnexus.com — Direct &amp; Personal</div>
+                </div>
+              </div>
+              <span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">DIRECT</span>
+            </label>
+          </div>
+        </div>
+
         <div id="student-modal-error" class="hidden p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-600 text-xs"></div>
 
         <!-- Footer Actions -->
@@ -3200,6 +3666,58 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       </form>
     </div>
   </div>
+
+  ${!isStudent ? `
+  <!-- ASSIGN INDIVIDUAL EMAIL TO STUDENT MODAL (ADMIN ONLY) -->
+  <div id="assign-mail-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
+        <div class="flex items-center space-x-2.5">
+          <div class="w-8 h-8 rounded-lg bg-purple-100 text-purple-600 flex items-center justify-center font-bold text-sm">
+            <i class="fa-solid fa-user-check"></i>
+          </div>
+          <div>
+            <h3 class="font-bold text-sm text-slate-900">Assign Email to Student</h3>
+            <p class="text-[11px] text-slate-500">Delegate only this specific email without exposing the full admin inbox</p>
+          </div>
+        </div>
+        <button onclick="closeAssignMailModal()" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors">
+          <i class="fa-solid fa-xmark text-sm"></i>
+        </button>
+      </div>
+      <form id="assign-mail-form" onsubmit="saveAssignMailModal(event)" class="p-5 space-y-4">
+        <div class="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+          <div class="text-[10px] font-semibold uppercase text-slate-400 mb-0.5">Email Subject</div>
+          <div id="assign-mail-subject-preview" class="font-semibold text-slate-800 truncate"></div>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Select Student *</label>
+          <select id="assign-student-select" required class="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-purple-500">
+            <option value="">Loading students...</option>
+          </select>
+          <p class="text-[11px] text-slate-500 mt-1">The student will see this email in their "Assigned Tasks" tab and can reply or mark it Handled.</p>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Instruction Note (Optional)</label>
+          <textarea id="assign-mail-note" rows="3" placeholder="e.g. Please reply to this applicant with onboarding steps today." class="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-purple-500"></textarea>
+        </div>
+        <div id="assign-mail-error" class="hidden p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-600 text-xs"></div>
+        <div class="pt-3 border-t border-slate-100 flex items-center justify-between">
+          <button type="button" id="btn-modal-unassign" onclick="unassignCurrentMail()" class="hidden px-3 py-2 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 transition-colors">
+            <i class="fa-solid fa-user-minus mr-1"></i> Unassign
+          </button>
+          <div class="flex items-center space-x-2 ml-auto">
+            <button type="button" onclick="closeAssignMailModal()" class="px-3.5 py-2 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 transition-colors">Cancel</button>
+            <button type="submit" id="btn-save-assign-mail" class="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg text-xs font-semibold shadow-sm active:scale-95 transition-all flex items-center space-x-1.5">
+              <i class="fa-solid fa-check"></i>
+              <span>Assign Email</span>
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+  ` : ''}
 
   <!-- COMPOSE MODAL (WITH DRAFT SAVING SUPPORT) -->
   <div id="compose-modal" class="hidden fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50 transition-all">
@@ -3233,6 +3751,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
               <select id="compose-from" class="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs focus:ring-2 focus:ring-indigo-500 text-slate-800 bg-white font-medium cursor-pointer">
                 ${isStudent ? `
                 <option value="${studentEmail}">${studentDisplayName} &lt;${studentEmail}&gt;</option>
+                ${delegatedMailboxes.map((acc) => `<option value="${acc.email}">${acc.name} &lt;${acc.email}&gt; (Assigned)</option>`).join('')}
                 ` : `
                 <option value="info@devgeeksnexus.com">DevGeeksNexus Team &lt;info@devgeeksnexus.com&gt;</option>
                 <option value="ayomidebobani@devgeeksnexus.com">Ayomide Bobani &lt;ayomidebobani@devgeeksnexus.com&gt;</option>
@@ -3396,6 +3915,9 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
     let selectedMsg = null;
     let attachedFiles = [];
     let currentDraftId = null;
+    let activeAssignedMessageId = null;
+    const isStudentSession = ${isStudent ? 'true' : 'false'};
+    const currentStudentEmail = '${studentEmail.toLowerCase()}';
 
     // NEXUS MEET STATE
     let jitsiApi = null;
@@ -3450,19 +3972,24 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       const infoUnread = stats['info@devgeeksnexus.com'] ? stats['info@devgeeksnexus.com'].unread : 0;
       const ayoUnread = stats['ayomidebobani@devgeeksnexus.com'] ? stats['ayomidebobani@devgeeksnexus.com'].unread : 0;
       const adminUnread = stats['admin@devgeeksnexus.com'] ? stats['admin@devgeeksnexus.com'].unread : 0;
+      const assignedUnread = stats['assigned'] ? stats['assigned'].unread : 0;
 
       const bAll = document.getElementById('badge-acc-all'); if (bAll) bAll.textContent = allUnread;
       const bInfo = document.getElementById('badge-acc-info'); if (bInfo) bInfo.textContent = infoUnread;
       const bAyo = document.getElementById('badge-acc-ayomide'); if (bAyo) bAyo.textContent = ayoUnread;
       const bAdmin = document.getElementById('badge-acc-admin'); if (bAdmin) bAdmin.textContent = adminUnread;
+      const bAssigned = document.getElementById('badge-acc-assigned'); if (bAssigned) bAssigned.textContent = assignedUnread;
       const bStudent = document.getElementById('badge-acc-student');
-      if (bStudent && stats[currentAccount.toLowerCase()]) {
-        bStudent.textContent = stats[currentAccount.toLowerCase()].unread || 0;
+      if (bStudent && currentStudentEmail && stats[currentStudentEmail]) {
+        bStudent.textContent = stats[currentStudentEmail].unread || 0;
       }
 
       if (currentAccount === 'all') {
         const unreadEl = document.getElementById('unread-count');
         if (unreadEl) unreadEl.textContent = allUnread;
+      } else if (currentAccount === 'assigned') {
+        const unreadEl = document.getElementById('unread-count');
+        if (unreadEl) unreadEl.textContent = assignedUnread;
       } else if (stats[currentAccount.toLowerCase()]) {
         const unreadEl = document.getElementById('unread-count');
         if (unreadEl) unreadEl.textContent = stats[currentAccount.toLowerCase()].unread;
@@ -3486,6 +4013,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         { id: 'acc-ayomide', target: 'ayomidebobani@devgeeksnexus.com', label: 'Ayomide Bobani' },
         { id: 'acc-admin', target: 'admin@devgeeksnexus.com', label: 'Admin' },
         { id: 'acc-student', target: '${studentEmail}', label: '${studentDisplayName || "Student Mailbox"}' },
+        { id: 'acc-assigned', target: 'assigned', label: isStudentSession ? 'Assigned Tasks' : 'Assigned to Students' },
       ];
 
       buttons.forEach(b => {
@@ -3592,9 +4120,17 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         } else if (accKey.includes('admin')) {
           badgeText = 'admin';
           badgeClass = 'bg-amber-50 text-amber-700 border-amber-200';
+        } else if (accKey && !accKey.includes('info@devgeeksnexus.com')) {
+          badgeText = accKey.split('@')[0].slice(0, 12);
+          badgeClass = 'bg-sky-50 text-sky-700 border-sky-200';
         }
 
         const isDraft = currentFolder === 'drafts' || m.folder === 'drafts';
+        const assignPill = m.assignment
+          ? (m.assignment.status === 'completed'
+              ? '<span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold bg-emerald-50 text-emerald-700 border-emerald-200"><i class="fa-solid fa-check mr-0.5"></i>' + escapeHtml(isStudentSession ? 'Handled' : m.assignment.studentName) + '</span>'
+              : '<span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold bg-purple-50 text-purple-700 border-purple-200"><i class="fa-solid fa-user-check mr-0.5"></i>' + escapeHtml(isStudentSession ? 'Assigned' : m.assignment.studentName) + '</span>')
+          : '';
 
         return \`
           <div onclick="selectMessage('\${m.id}')" class="p-3 sm:p-3.5 cursor-pointer transition-colors border-l-4 \${
@@ -3609,8 +4145,9 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
             <div class="text-xs font-medium text-slate-800 truncate mb-1">\${escapeHtml(m.subject || (isDraft ? '(Draft - No Subject)' : '(No Subject)'))}</div>
             <div class="text-xs text-slate-500 line-clamp-2 mb-2">\${escapeHtml(m.text || '')}</div>
             <div class="flex items-center justify-between pt-1 text-[10px]">
-              <div class="flex items-center space-x-1.5">
+              <div class="flex items-center flex-wrap gap-1">
                 <span class="px-1.5 py-0.5 rounded border text-[9px] font-mono font-medium uppercase \${badgeClass}">\${badgeText}</span>
+                \${assignPill}
                 \${isDraft ? '<span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold bg-amber-100 text-amber-800 border-amber-300">DRAFT</span>' : ''}
                 \${m.isSpam ? '<span class="px-1.5 py-0.5 rounded border text-[9px] font-semibold bg-rose-100 text-rose-800 border-rose-300">SPAM</span>' : ''}
               </div>
@@ -3655,6 +4192,52 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       document.getElementById('detail-from').textContent = selectedMsg.from;
       document.getElementById('detail-to').textContent = selectedMsg.to || '(No Recipient)';
 
+      // Assignment Banner
+      const assignBanner = document.getElementById('detail-assignment-banner');
+      if (assignBanner) {
+        if (selectedMsg.assignment) {
+          const a = selectedMsg.assignment;
+          assignBanner.classList.remove('hidden');
+          const studEl = document.getElementById('assign-banner-student');
+          const statusEl = document.getElementById('assign-banner-status');
+          const metaEl = document.getElementById('assign-banner-meta');
+          const noteEl = document.getElementById('assign-banner-note');
+          const toggleBtn = document.getElementById('btn-toggle-assign-status');
+
+          if (studEl) studEl.textContent = a.studentName + ' (' + a.studentEmail + ')';
+          if (metaEl) metaEl.textContent = 'Assigned by ' + (a.assignedBy || 'Admin') + ' on ' + new Date(a.assignedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+          if (noteEl) {
+            if (a.note) {
+              noteEl.textContent = 'Note: "' + a.note + '"';
+              noteEl.classList.remove('hidden');
+            } else {
+              noteEl.classList.add('hidden');
+            }
+          }
+          if (a.status === 'completed') {
+            if (statusEl) {
+              statusEl.textContent = 'Handled';
+              statusEl.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800';
+            }
+            if (toggleBtn) {
+              toggleBtn.innerHTML = '<i class="fa-solid fa-rotate-left mr-1"></i> Reopen';
+              toggleBtn.className = 'px-2.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-[11px] font-semibold shadow-xs transition-colors';
+            }
+          } else {
+            if (statusEl) {
+              statusEl.textContent = 'Pending';
+              statusEl.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800';
+            }
+            if (toggleBtn) {
+              toggleBtn.innerHTML = '<i class="fa-solid fa-check mr-1"></i> Mark Handled';
+              toggleBtn.className = 'px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-semibold shadow-xs transition-colors';
+            }
+          }
+        } else {
+          assignBanner.classList.add('hidden');
+        }
+      }
+
       // Quarantined Spam Notice
       const spamNotice = document.getElementById('detail-spam-notice');
       if (selectedMsg.isSpam || selectedMsg.folder === 'spam') {
@@ -3695,6 +4278,9 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       } else if (accKey.includes('admin')) {
         badgeEl.textContent = 'admin@devgeeksnexus.com';
         badgeEl.className = 'px-2 py-0.5 rounded text-[10px] sm:text-[11px] font-mono font-medium bg-amber-100 text-amber-800 border border-amber-200';
+      } else if (accKey && !accKey.includes('info@devgeeksnexus.com') && accKey.includes('@devgeeksnexus.com')) {
+        badgeEl.textContent = accKey;
+        badgeEl.className = 'px-2 py-0.5 rounded text-[10px] sm:text-[11px] font-mono font-medium bg-sky-100 text-sky-800 border border-sky-200';
       } else {
         badgeEl.textContent = 'info@devgeeksnexus.com';
         badgeEl.className = 'px-2 py-0.5 rounded text-[10px] sm:text-[11px] font-mono font-medium bg-indigo-100 text-indigo-800 border border-indigo-200';
@@ -3800,21 +4386,59 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       return String(str).split(String.fromCharCode(10)).join('<br/>');
     }
 
+    function selectBestFromAddress(preferredAcc, msgObj) {
+      const fromSelect = document.getElementById('compose-from');
+      if (!fromSelect) return;
+
+      // Remove any stale temporary option from a previous assigned-email reply
+      const oldTemp = fromSelect.querySelector('option[data-temp-assigned="1"]');
+      if (oldTemp) oldTemp.remove();
+      activeAssignedMessageId = null;
+
+      const accKey = String(preferredAcc || '').trim().toLowerCase();
+      let desired = '';
+      if (accKey.includes('ayomidebobani@devgeeksnexus.com')) desired = 'ayomidebobani@devgeeksnexus.com';
+      else if (accKey.includes('admin@devgeeksnexus.com')) desired = 'admin@devgeeksnexus.com';
+      else if (accKey.includes('info@devgeeksnexus.com')) desired = 'info@devgeeksnexus.com';
+      else if (accKey && accKey.includes('@devgeeksnexus.com')) desired = accKey;
+
+      const options = Array.from(fromSelect.options).map(o => o.value.toLowerCase());
+      if (desired && options.includes(desired)) {
+        fromSelect.value = desired;
+        return;
+      }
+
+      // If student is replying to an individually assigned admin email, add a temporary option for that email's mailbox
+      if (isStudentSession && msgObj && msgObj.assignment && msgObj.assignment.studentEmail && msgObj.assignment.studentEmail.toLowerCase() === currentStudentEmail && desired) {
+        const opt = document.createElement('option');
+        opt.value = desired;
+        opt.textContent = desired + ' (Reply for Assigned Mail)';
+        opt.setAttribute('data-temp-assigned', '1');
+        fromSelect.appendChild(opt);
+        fromSelect.value = desired;
+        activeAssignedMessageId = msgObj.id;
+        return;
+      }
+
+      if (currentAccount && currentAccount !== 'all' && currentAccount !== 'assigned' && options.includes(currentAccount.toLowerCase())) {
+        fromSelect.value = currentAccount.toLowerCase();
+        return;
+      }
+
+      if (fromSelect.options.length > 0) {
+        fromSelect.selectedIndex = 0;
+      }
+    }
+
     function replyToCurrentMessage() {
       if (!selectedMsg) return;
       openCompose();
       document.getElementById('compose-to').value = selectedMsg.from || '';
       const subj = selectedMsg.subject || '';
       document.getElementById('compose-subject').value = subj.startsWith('Re:') ? subj : 'Re: ' + subj;
-      
+
       const accKey = (selectedMsg.account || selectedMsg.to || '').toLowerCase();
-      if (accKey.includes('ayomidebobani')) {
-        document.getElementById('compose-from').value = 'ayomidebobani@devgeeksnexus.com';
-      } else if (accKey.includes('admin')) {
-        document.getElementById('compose-from').value = 'admin@devgeeksnexus.com';
-      } else {
-        document.getElementById('compose-from').value = 'info@devgeeksnexus.com';
-      }
+      selectBestFromAddress(accKey, selectedMsg);
 
       const editor = document.getElementById('compose-editor');
       const senderDisplay = selectedMsg.fromName ? (selectedMsg.fromName + ' &lt;' + selectedMsg.from + '&gt;') : selectedMsg.from;
@@ -3840,13 +4464,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       document.getElementById('compose-subject').value = origSubject.toLowerCase().startsWith('fwd:') ? origSubject : 'Fwd: ' + origSubject;
 
       const accKey = (selectedMsg.account || selectedMsg.to || '').toLowerCase();
-      if (accKey.includes('ayomidebobani')) {
-        document.getElementById('compose-from').value = 'ayomidebobani@devgeeksnexus.com';
-      } else if (accKey.includes('admin')) {
-        document.getElementById('compose-from').value = 'admin@devgeeksnexus.com';
-      } else {
-        document.getElementById('compose-from').value = 'info@devgeeksnexus.com';
-      }
+      selectBestFromAddress(accKey, selectedMsg);
 
       // Carry forward attachments if present
       if (selectedMsg.attachments && selectedMsg.attachments.length > 0) {
@@ -4371,9 +4989,15 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       if (!tbody) return;
 
       if (!students || students.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-slate-400 text-xs">No student mailboxes created yet. Click "Create Student Mailbox" above.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="py-6 text-center text-slate-400 text-xs">No student mailboxes created yet. Click "Create Student Mailbox" above.</td></tr>';
         return;
       }
+
+      const mailboxLabelMap = {
+        'info@devgeeksnexus.com': { label: 'Info Desk', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+        'admin@devgeeksnexus.com': { label: 'Admin', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+        'ayomidebobani@devgeeksnexus.com': { label: 'Ayomide', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+      };
 
       tbody.innerHTML = students.map(s => {
         let statusBadge = '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Active</span>';
@@ -4394,14 +5018,24 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
           }
         }
 
+        const assignedList = Array.isArray(s.assignedMailboxes) ? s.assignedMailboxes : [];
+        const assignedHtml = assignedList.length > 0
+          ? '<div class="flex flex-wrap gap-1">' + assignedList.map(m => {
+              const meta = mailboxLabelMap[String(m).toLowerCase()] || { label: m.split('@')[0], cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+              return '<span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ' + meta.cls + '">' + escapeHtml(meta.label) + '</span>';
+            }).join('') + '</div>'
+          : '<span class="text-slate-400 italic text-[11px]">None (Isolated)</span>';
+
         return '<tr class="hover:bg-slate-50/50 transition-colors">' +
-          '<td class="py-2.5 px-3 font-semibold text-slate-900">' + s.firstName + ' ' + s.lastName + '</td>' +
-          '<td class="py-2.5 px-3 font-mono text-sky-700 font-medium">' + s.studentEmail + '</td>' +
-          '<td class="py-2.5 px-3 font-mono text-slate-600">' + s.activeEmail + '</td>' +
+          '<td class="py-2.5 px-3 font-semibold text-slate-900">' + escapeHtml(s.firstName + ' ' + s.lastName) + '</td>' +
+          '<td class="py-2.5 px-3 font-mono text-sky-700 font-medium">' + escapeHtml(s.studentEmail) + '</td>' +
+          '<td class="py-2.5 px-3 font-mono text-slate-600">' + escapeHtml(s.activeEmail) + '</td>' +
+          '<td class="py-2.5 px-3">' + assignedHtml + '</td>' +
           '<td class="py-2.5 px-3">' + expiryDisplay + '</td>' +
           '<td class="py-2.5 px-3">' + statusBadge + '</td>' +
           '<td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">' +
-            '<button data-id="' + s.id + '" onclick="openEditStudentModal(this.dataset.id)" class="p-1.5 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded transition-colors" title="Edit Student Mailbox"><i class="fa-solid fa-pen-to-square"></i></button>' +
+            '<button data-id="' + s.id + '" onclick="openEditStudentModal(this.dataset.id, true)" class="p-1.5 text-amber-600 hover:text-amber-800 hover:bg-amber-50 rounded transition-colors" title="Assign Admin Mailboxes"><i class="fa-solid fa-key"></i></button>' +
+            '<button data-id="' + s.id + '" onclick="openEditStudentModal(this.dataset.id, false)" class="p-1.5 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded transition-colors" title="Edit Student Mailbox"><i class="fa-solid fa-pen-to-square"></i></button>' +
             '<button data-id="' + s.id + '" data-name="' + encodeURIComponent(s.firstName + ' ' + s.lastName) + '" onclick="deleteStudentAccount(this.dataset.id, decodeURIComponent(this.dataset.name))" class="p-1.5 text-rose-600 hover:text-rose-800 hover:bg-rose-50 rounded transition-colors" title="Delete Student Mailbox"><i class="fa-solid fa-trash-can"></i></button>' +
           '</td>' +
         '</tr>';
@@ -4422,6 +5056,21 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       renderStudentTable(filtered);
     }
 
+    function setStudentDelegationCheckboxes(assignedList) {
+      const normalized = Array.isArray(assignedList) ? assignedList.map(x => String(x).toLowerCase()) : [];
+      document.querySelectorAll('.student-assign-mailbox').forEach(cb => {
+        cb.checked = normalized.includes(cb.value.toLowerCase());
+      });
+    }
+
+    function getSelectedStudentDelegationMailboxes() {
+      const selected = [];
+      document.querySelectorAll('.student-assign-mailbox').forEach(cb => {
+        if (cb.checked) selected.push(cb.value.toLowerCase());
+      });
+      return selected;
+    }
+
     function openCreateStudentModal() {
       document.getElementById('student-modal-title').textContent = 'Create Student Mailbox';
       document.getElementById('btn-save-student-text').textContent = 'Create Student Mailbox';
@@ -4429,17 +5078,20 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       document.getElementById('student-firstname').value = '';
       document.getElementById('student-lastname').value = '';
       document.getElementById('student-active-email').value = '';
+      const keepOpt = document.getElementById('student-validity-keep-opt');
+      if (keepOpt) keepOpt.classList.add('hidden');
       document.getElementById('student-validity').value = '30';
       document.getElementById('student-status').value = 'active';
       document.getElementById('student-email-preview').textContent = 'firstname.lastname@devgeeksnexus.com';
+      setStudentDelegationCheckboxes([]);
       document.getElementById('student-modal-error').classList.add('hidden');
       document.getElementById('student-modal').classList.remove('hidden');
     }
 
-    function openEditStudentModal(id) {
+    function openEditStudentModal(id, focusDelegation) {
       const student = allStudents.find(s => s.id === id);
       if (!student) return;
-      document.getElementById('student-modal-title').textContent = 'Edit Student Mailbox';
+      document.getElementById('student-modal-title').textContent = focusDelegation ? 'Assign Admin Mailboxes' : 'Edit Student Mailbox';
       document.getElementById('btn-save-student-text').textContent = 'Save Changes';
       document.getElementById('student-id').value = student.id;
       document.getElementById('student-firstname').value = student.firstName;
@@ -4447,9 +5099,18 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       document.getElementById('student-active-email').value = student.activeEmail;
       document.getElementById('student-status').value = student.status || 'active';
       document.getElementById('student-email-preview').textContent = student.studentEmail;
-      document.getElementById('student-validity').value = '30';
+      const keepOpt = document.getElementById('student-validity-keep-opt');
+      if (keepOpt) keepOpt.classList.remove('hidden');
+      document.getElementById('student-validity').value = 'keep';
+      setStudentDelegationCheckboxes(student.assignedMailboxes || []);
       document.getElementById('student-modal-error').classList.add('hidden');
       document.getElementById('student-modal').classList.remove('hidden');
+      if (focusDelegation) {
+        const box = document.getElementById('student-delegation-box');
+        if (box) {
+          setTimeout(() => box.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+        }
+      }
     }
 
     function closeStudentModal() {
@@ -4473,6 +5134,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       const activeEmail = document.getElementById('student-active-email').value.trim();
       const validityDays = document.getElementById('student-validity').value;
       const status = document.getElementById('student-status').value;
+      const assignedMailboxes = getSelectedStudentDelegationMailboxes();
       const errEl = document.getElementById('student-modal-error');
       const btnText = document.getElementById('btn-save-student-text');
 
@@ -4482,7 +5144,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       try {
         const url = '/api/admin/students';
         const method = id ? 'PUT' : 'POST';
-        const payload = { id, firstName, lastName, activeEmail, validityDays, status };
+        const payload = { id, firstName, lastName, activeEmail, validityDays, status, assignedMailboxes };
         const res = await fetch(url, {
           method,
           headers: { 'Content-Type': 'application/json' },
@@ -4501,6 +5163,154 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         errEl.classList.remove('hidden');
       } finally {
         btnText.textContent = id ? 'Save Changes' : 'Create Student Mailbox';
+      }
+    }
+
+    // INDIVIDUAL EMAIL ASSIGNMENT TO STUDENTS
+    async function openAssignMailModal() {
+      if (!selectedMsg) return;
+      const modal = document.getElementById('assign-mail-modal');
+      if (!modal) return;
+      const subjPreview = document.getElementById('assign-mail-subject-preview');
+      const selectEl = document.getElementById('assign-student-select');
+      const noteEl = document.getElementById('assign-mail-note');
+      const errEl = document.getElementById('assign-mail-error');
+      const unassignBtn = document.getElementById('btn-modal-unassign');
+
+      if (subjPreview) subjPreview.textContent = selectedMsg.subject || '(No Subject)';
+      if (noteEl) noteEl.value = (selectedMsg.assignment && selectedMsg.assignment.note) ? selectedMsg.assignment.note : '';
+      if (errEl) errEl.classList.add('hidden');
+      if (unassignBtn) {
+        if (selectedMsg.assignment) unassignBtn.classList.remove('hidden');
+        else unassignBtn.classList.add('hidden');
+      }
+
+      if (selectEl) {
+        selectEl.innerHTML = '<option value="">Loading students...</option>';
+      }
+      modal.classList.remove('hidden');
+
+      try {
+        if (!allStudents || allStudents.length === 0) {
+          const res = await fetch('/api/admin/students');
+          if (res.ok) {
+            const data = await res.json();
+            allStudents = data.students || [];
+          }
+        }
+        const activeStuds = (allStudents || []).filter(s => s.status !== 'suspended');
+        if (activeStuds.length === 0) {
+          selectEl.innerHTML = '<option value="">No active students found — create one in Security & Roles first</option>';
+        } else {
+          selectEl.innerHTML = '<option value="">-- Choose a student --</option>' + activeStuds.map(s =>
+            '<option value="' + escapeHtml(s.studentEmail) + '">' + escapeHtml(s.firstName + ' ' + s.lastName + ' (' + s.studentEmail + ')') + '</option>'
+          ).join('');
+          if (selectedMsg.assignment && selectedMsg.assignment.studentEmail) {
+            selectEl.value = selectedMsg.assignment.studentEmail;
+          }
+        }
+      } catch (e) {
+        if (selectEl) selectEl.innerHTML = '<option value="">Failed to load student list</option>';
+      }
+    }
+
+    function closeAssignMailModal() {
+      const modal = document.getElementById('assign-mail-modal');
+      if (modal) modal.classList.add('hidden');
+    }
+
+    async function saveAssignMailModal(e) {
+      e.preventDefault();
+      if (!selectedMsg) return;
+      const studentEmail = (document.getElementById('assign-student-select').value || '').trim();
+      const note = (document.getElementById('assign-mail-note').value || '').trim();
+      const errEl = document.getElementById('assign-mail-error');
+      const btn = document.getElementById('btn-save-assign-mail');
+
+      if (!studentEmail) {
+        errEl.textContent = 'Please select a student to assign this email to.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      errEl.classList.add('hidden');
+      if (btn) btn.disabled = true;
+
+      try {
+        const res = await fetch('/api/admin/assign-message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messageId: selectedMsg.id,
+            studentEmail,
+            note,
+            originalAccount: selectedMsg.account || 'admin@devgeeksnexus.com',
+          })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          selectedMsg.assignment = data.assignment;
+          closeAssignMailModal();
+          await loadMessages();
+          selectMessage(selectedMsg.id);
+        } else {
+          errEl.textContent = data.error || 'Failed to assign email.';
+          errEl.classList.remove('hidden');
+        }
+      } catch (err) {
+        errEl.textContent = 'Network error while assigning email.';
+        errEl.classList.remove('hidden');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function unassignCurrentMail() {
+      if (!selectedMsg || !selectedMsg.assignment) return;
+      if (!confirm('Remove student assignment from this email?')) return;
+      try {
+        const res = await fetch('/api/admin/assign-message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ messageId: selectedMsg.id, studentEmail: '' })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          selectedMsg.assignment = null;
+          closeAssignMailModal();
+          await loadMessages();
+          if (currentAccount === 'assigned') {
+            selectedMsg = null;
+            document.getElementById('message-detail').classList.add('hidden');
+            document.getElementById('empty-state').classList.remove('hidden');
+          } else {
+            selectMessage(selectedMsg.id);
+          }
+        }
+      } catch (e) {
+        alert('Failed to unassign email.');
+      }
+    }
+
+    async function toggleAssignmentStatus() {
+      if (!selectedMsg || !selectedMsg.assignment) return;
+      const nextStatus = selectedMsg.assignment.status === 'completed' ? 'open' : 'completed';
+      try {
+        const res = await fetch('/api/messages/assignment-status', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ messageId: selectedMsg.id, status: nextStatus })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          selectedMsg.assignment = data.assignment;
+          await loadMessages();
+          selectMessage(selectedMsg.id);
+        } else {
+          alert(data.error || 'Could not update status.');
+        }
+      } catch (e) {
+        alert('Network error updating assignment status.');
       }
     }
 
@@ -5226,7 +6036,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         modalTitle.textContent = 'Edit Draft';
         draftPill.classList.remove('hidden');
 
-        document.getElementById('compose-from').value = draft.from || draft.account || 'info@devgeeksnexus.com';
+        selectBestFromAddress(draft.from || draft.account || currentAccount, null);
         document.getElementById('compose-to').value = draft.to || '';
         document.getElementById('compose-subject').value = draft.subject === '(Draft)' ? '' : (draft.subject || '');
         editor.innerHTML = draft.html || (draft.text ? '<p>' + nl2br(draft.text) + '</p>' : '');
@@ -5252,11 +6062,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
         modalTitle.textContent = 'New Email Message';
         draftPill.classList.add('hidden');
 
-        if (currentAccount !== 'all') {
-          document.getElementById('compose-from').value = currentAccount;
-        } else {
-          document.getElementById('compose-from').value = 'info@devgeeksnexus.com';
-        }
+        selectBestFromAddress(currentAccount, null);
         document.getElementById('compose-to').value = '';
         document.getElementById('compose-subject').value = '';
         editor.innerHTML = '<p></p>';
@@ -5275,6 +6081,12 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
       document.getElementById('compose-modal').classList.add('hidden');
       document.getElementById('send-alert').classList.add('hidden');
       document.getElementById('draft-saved-notice').classList.add('hidden');
+      const fromSelect = document.getElementById('compose-from');
+      if (fromSelect) {
+        const oldTemp = fromSelect.querySelector('option[data-temp-assigned="1"]');
+        if (oldTemp) oldTemp.remove();
+      }
+      activeAssignedMessageId = null;
       currentDraftId = null;
       cancelSchedule();
     }
@@ -5376,6 +6188,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
             trackOpens,
             trackClicks,
             scheduledAt,
+            assignedMessageId: activeAssignedMessageId,
           })
         });
 
