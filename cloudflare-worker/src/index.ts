@@ -1,6 +1,7 @@
 import PostalMime from 'postal-mime';
 import { Buffer } from 'node:buffer';
 import { LOGO_PNG_BASE64, FAVICON_PNG_BASE64 } from './logoAsset';
+import { APP_CSS } from './stylesAsset';
 
 export interface Env {
   RESEND_API_KEY?: string;
@@ -252,6 +253,13 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
+
+const SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Content-Security-Policy': 'upgrade-insecure-requests',
 };
 
 function parseEmailList(input: any): string[] {
@@ -709,7 +717,31 @@ export default {
 
     const url = new URL(request.url);
 
-    // PUBLIC BRAND ASSETS: /logo.png, /favicon.png, /favicon.ico, /manifest.webmanifest
+    // ENFORCE HTTPS (Redirect all non-localhost HTTP traffic to HTTPS with HSTS)
+    const isLocalhost = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (!isLocalhost && url.protocol === 'http:') {
+      const httpsUrl = new URL(request.url);
+      httpsUrl.protocol = 'https:';
+      return new Response(null, {
+        status: 301,
+        headers: {
+          Location: httpsUrl.toString(),
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+        },
+      });
+    }
+
+    // PUBLIC BRAND ASSETS: /app.css, /logo.png, /favicon.png, /favicon.ico, /manifest.webmanifest
+    if (url.pathname === '/app.css') {
+      return new Response(APP_CSS, {
+        headers: {
+          'Content-Type': 'text/css; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+
     if (url.pathname === '/logo.png') {
       const bytes = Buffer.from(LOGO_PNG_BASE64, 'base64');
       return new Response(bytes, {
@@ -873,6 +905,7 @@ export default {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
           'Pragma': 'no-cache',
+          ...SECURITY_HEADERS,
         },
       });
     }
@@ -1133,6 +1166,7 @@ export default {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
           'Pragma': 'no-cache',
+          ...SECURITY_HEADERS,
         },
       });
     }
@@ -2524,6 +2558,7 @@ export default {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
         'Pragma': 'no-cache',
+        ...SECURITY_HEADERS,
       },
     });
   },
@@ -2582,7 +2617,7 @@ function renderWebAppHtml(currentUserEmail?: string, currentStudent?: StudentAcc
   <link rel="apple-touch-icon" href="/logo.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <meta name="theme-color" content="#0f172a">
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <!-- Jitsi Meet WebRTC Video & Screen Share Engine -->
   <script src="https://meet.jit.si/external_api.js"></script>
@@ -6471,7 +6506,7 @@ function renderStandaloneMeetHtml(initialRoom: string): string {
   <link rel="apple-touch-icon" href="/logo.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <meta name="theme-color" content="#0f172a">
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <!-- Jitsi Meet WebRTC Video & Screen Share Engine -->
   <script src="https://meet.jit.si/external_api.js"></script>
@@ -6930,7 +6965,7 @@ function renderLoginHtml(defaultEmail: string): string {
   <link rel="apple-touch-icon" href="/logo.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <meta name="theme-color" content="#0f172a">
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');

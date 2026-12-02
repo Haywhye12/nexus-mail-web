@@ -4,8 +4,9 @@
   "description": "Cloudflare Email Routing Worker that parses incoming emails and triggers webhooks",
   "main": "src/index.ts",
   "scripts": {
+    "build:css": "node scripts/build-css.mjs",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "npm run build:css && wrangler deploy"
   },
   "dependencies": {
     "postal-mime": "^2.4.2"
@@ -13,6 +14,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241112.0",
     "@types/node": "^26.6.11",
+    "tailwindcss": "^3.4.17",
     "typescript": "^5.6.3",
     "wrangler": "^3.90.0"
   }
